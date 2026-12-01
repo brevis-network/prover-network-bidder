@@ -355,7 +355,7 @@ func retrieveInputs(inputData string, inputUrl string) ([]byte, error) {
 
 func (s *Scheduler) scheduleReveal() {
 	for {
-		time.Sleep(5 * time.Second)
+		time.Sleep(1 * time.Second)
 		bids, err := s.FindToBeRevealedBid(context.Background(), time.Now().Unix())
 		if err != nil {
 			log.Errorf("FindToBeRevealedBid err: %s", err)
