@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/rand"
@@ -18,6 +19,7 @@ import (
 	"github.com/brevis-network/prover-network-bidder/eth"
 	"github.com/brevis-network/prover-network-bidder/onchain"
 	"github.com/celer-network/goutils/log"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
@@ -30,6 +32,17 @@ type Scheduler struct {
 	*onchain.ChainClient
 	*client.ProverNetworkClient
 	ruleConfig *config.RuleConfig
+	// Bids sent but not seen mined within the wait, by request id; only scheduleBid touches it.
+	pendingBids map[string]pendingBid
+}
+
+// pendingBid is a bid whose transaction was not seen mined in time. The next round settles it
+// from the chain instead of bidding again: the market takes a second bid from the same prover,
+// and every extra bid costs gas and shows on chain.
+type pendingBid struct {
+	fee, nonce *big.Int
+	bidHash    common.Hash
+	tx         common.Hash
 }
 
 func NewScheduler(db *dal.DAL, c *onchain.ChainClient, p *client.ProverNetworkClient) (*Scheduler, error) {
@@ -38,7 +51,7 @@ func NewScheduler(db *dal.DAL, c *onchain.ChainClient, p *client.ProverNetworkCl
 	if err != nil {
 		return nil, fmt.Errorf("UnmarshalKey err: %w", err)
 	}
-	return &Scheduler{db, c, p, &ruleConfig}, nil
+	return &Scheduler{db, c, p, &ruleConfig, map[string]pendingBid{}}, nil
 }
 
 func (s *Scheduler) Start() {
@@ -133,6 +146,23 @@ func (s *Scheduler) scheduleBid() {
 			continue
 		}
 		for _, req := range reqs {
+			// A bid of an earlier round whose tx was not seen mined: settle it from the chain first,
+			// so that a slow tx does not turn into a second bid.
+			if p, ok := s.pendingBids[req.ReqID]; ok {
+				landed, pending := s.checkPendingBid(req.ReqID, p)
+				if landed {
+					delete(s.pendingBids, req.ReqID)
+					log.Infof("Bid req %s tx %s landed", req.ReqID, p.tx.Hex())
+					s.recordBid(req.ReqID, req.CreatedAt, p.fee, p.nonce)
+					continue
+				}
+				if pending {
+					continue
+				}
+				delete(s.pendingBids, req.ReqID)
+				log.Warnf("Bid req %s tx %s did not land; bidding again if still in time", req.ReqID, p.tx.Hex())
+			}
+
 			if req.CreatedAt+int64(s.BiddingPhaseDuration)+int64(s.RevealPhaseDuration)+int64(s.ruleConfig.ProveMinDuration) > req.Deadline {
 				log.Infof("req %s deadline %d too soon", req.ReqID, req.Deadline)
 				err = s.UpdateRequestAsProcessed(context.Background(), req.ReqID)
@@ -271,6 +301,11 @@ func (s *Scheduler) scheduleBid() {
 					return s.Bid(opts, common.HexToHash(req.ReqID), common.BytesToHash(bidHash))
 				})
 			if err != nil {
+				if tx != nil && errors.Is(err, context.DeadlineExceeded) {
+					log.Warnf("Bid req %s tx %s not mined yet; checking it next round", req.ReqID, tx.Hash().Hex())
+					s.pendingBids[req.ReqID] = pendingBid{fee: myFee, nonce: nonce, bidHash: common.BytesToHash(bidHash), tx: tx.Hash()}
+					continue
+				}
 				errString := err.Error()
 				var jsonErr JsonError
 				errJson, _ := json.Marshal(err)
@@ -294,25 +329,61 @@ func (s *Scheduler) scheduleBid() {
 				continue
 			}
 			log.Infof("Bid req %s tx %s", req.ReqID, tx.Hash().Hex())
-			err = s.UpdateRequestAsProcessed(context.Background(), req.ReqID)
-			if err != nil {
-				log.Errorf("UpdateRequestAsProcessed %s err: %s", req.ReqID, err)
-			}
-
-			shouldRevealAfter := req.CreatedAt + int64(s.BiddingPhaseDuration)
-			shouldRevealBefore := shouldRevealAfter + int64(s.RevealPhaseDuration)
-			err = s.AddBid(context.Background(), dal.AddBidParams{
-				ReqID:              req.ReqID,
-				MyFee:              myFee.String(),
-				BidNonce:           nonce.String(),
-				ShouldRevealAfter:  shouldRevealAfter,
-				ShouldRevealBefore: shouldRevealBefore,
-			})
-			if err != nil {
-				log.Errorf("AddBid %s err: %s", req.ReqID, err)
-			}
+			s.recordBid(req.ReqID, req.CreatedAt, myFee, nonce)
 		}
 	}
+}
+
+// recordBid marks the request processed and keeps the bid for scheduleReveal.
+func (s *Scheduler) recordBid(reqID string, createdAt int64, fee, nonce *big.Int) {
+	err := s.UpdateRequestAsProcessed(context.Background(), reqID)
+	if err != nil {
+		log.Errorf("UpdateRequestAsProcessed %s err: %s", reqID, err)
+	}
+
+	shouldRevealAfter := createdAt + int64(s.BiddingPhaseDuration)
+	shouldRevealBefore := shouldRevealAfter + int64(s.RevealPhaseDuration)
+	err = s.AddBid(context.Background(), dal.AddBidParams{
+		ReqID:              reqID,
+		MyFee:              fee.String(),
+		BidNonce:           nonce.String(),
+		ShouldRevealAfter:  shouldRevealAfter,
+		ShouldRevealBefore: shouldRevealBefore,
+	})
+	if err != nil {
+		log.Errorf("AddBid %s err: %s", reqID, err)
+	}
+}
+
+// checkPendingBid tells whether a pending bid landed (the market holds its bid hash) or its tx is
+// still pending. Neither means the tx was dropped or failed, and the caller may bid again.
+func (s *Scheduler) checkPendingBid(reqID string, p pendingBid) (landed, pending bool) {
+	held, err := s.GetBidHash(nil, common.HexToHash(reqID), common.HexToAddress(s.ProverEthAddr))
+	if err != nil {
+		log.Errorf("GetBidHash req %s err: %s", reqID, err)
+		return false, true // unknown: look again next round
+	}
+	if common.Hash(held) == p.bidHash {
+		return true, false
+	}
+	_, isPending, err := s.TransactionByHash(context.Background(), p.tx)
+	if errors.Is(err, ethereum.NotFound) {
+		return false, false // dropped
+	}
+	if err != nil {
+		log.Errorf("TransactionByHash %s err: %s", p.tx.Hex(), err)
+		return false, true
+	}
+	if isPending {
+		return false, true
+	}
+	// Mined after the GetBidHash call, or mined and failed: the receipt tells which.
+	receipt, err := s.TransactionReceipt(context.Background(), p.tx)
+	if err != nil {
+		log.Errorf("TransactionReceipt %s err: %s", p.tx.Hex(), err)
+		return false, true
+	}
+	return receipt.Status == ethtypes.ReceiptStatusSuccessful, false
 }
 
 // HEAD for content length, if larger than maxSize, return false
