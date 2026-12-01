@@ -28,4 +28,16 @@ type RuleConfig struct {
 	VkWhitelist []string `mapstructure:"vk_whitelist"`
 	// if not empty, skip the requests targeted to the blacklist apps
 	VkBlacklist []string `mapstructure:"vk_blacklist"`
+	// request versions (the market's verifier versions) to bid on; empty means [1], the Pico 3.x
+	// verifier. A request whose verifier cannot check this prover's proofs can never be fulfilled,
+	// and the prover that wins it is slashed.
+	Versions []uint32 `mapstructure:"versions"`
+}
+
+// AcceptedVersions returns the request versions to bid on.
+func (r *RuleConfig) AcceptedVersions() []uint32 {
+	if len(r.Versions) == 0 {
+		return []uint32{1}
+	}
+	return r.Versions
 }

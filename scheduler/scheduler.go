@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"math/rand"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -174,6 +175,22 @@ func (s *Scheduler) scheduleBid() {
 
 			if req.CreatedAt+int64(s.BiddingPhaseDuration) <= time.Now().Unix() {
 				log.Infof("req %s bidding phase ends", req.ReqID)
+				err = s.UpdateRequestAsProcessed(context.Background(), req.ReqID)
+				if err != nil {
+					log.Errorf("UpdateRequestAsProcessed %s err: %s", req.ReqID, err)
+				}
+				continue
+			}
+
+			// The version picks the verifier the proof is submitted to: bid only where this
+			// prover's proofs verify.
+			reqState, err := s.Requests(nil, common.HexToHash(req.ReqID))
+			if err != nil {
+				log.Errorf("Requests req %s err: %s", req.ReqID, err)
+				continue
+			}
+			if versions := s.ruleConfig.AcceptedVersions(); !slices.Contains(versions, reqState.Version) {
+				log.Infof("req %s version %d is not one this prover bids on %v", req.ReqID, reqState.Version, versions)
 				err = s.UpdateRequestAsProcessed(context.Background(), req.ReqID)
 				if err != nil {
 					log.Errorf("UpdateRequestAsProcessed %s err: %s", req.ReqID, err)

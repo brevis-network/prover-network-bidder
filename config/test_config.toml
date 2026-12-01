@@ -22,3 +22,4 @@ prover_gas_price="1"
 prove_min_duration=3600
 vk_whitelist=[]
 vk_blacklist=[]
+versions=[1] # request versions to bid on (the market's verifier versions); default [1], Pico 3.x
