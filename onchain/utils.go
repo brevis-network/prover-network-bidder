@@ -38,7 +38,9 @@ func TransactWaitSuccess(
 	}
 	receipt, err := waitMinedTxSuccess(ec, tx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("waitMinedTxSuccess err: %w", err)
+		// The tx was sent: return it, so that a caller can tell a slow tx (context.DeadlineExceeded)
+		// from one that was never sent.
+		return tx, nil, fmt.Errorf("waitMinedTxSuccess err: %w", err)
 	}
 	return tx, receipt, nil
 }
